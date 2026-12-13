@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=FM Radio
+Comment=Listen to FM radio with six station presets
+Exec=voncloft-radio
+Icon=radio
+Terminal=false
+Categories=AudioVideo;Audio;Player;Qt;
+StartupNotify=true
