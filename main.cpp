@@ -15,6 +15,44 @@ class Receiver : public QObject {
     int fd = -1;
     QString video;
     QTimer *timer = nullptr;
+    QTimer *seekTimer = nullptr;
+    bool seeking = false, seekConfirmed = false;
+    int seekStart = 98900, seekCandidate = 98900, seekDirection = 1, seekSteps = 0;
+    // US FM channel grid; Si4702 AN230 recommends a 25 dBuV RSSI threshold.
+    static constexpr int SeekThreshold = 25 * 873;
+    void advanceSeek() {
+        if (!seeking) return;
+        int index = seekDirection > 0 ? (seekCandidate - 87500) / 200 + 1
+                                     : (seekCandidate - 87500 + 199) / 200 - 1;
+        if (index > 102) index = 0;
+        if (index < 0) index = 102;
+        seekCandidate = 87500 + index * 200;
+        if (++seekSteps > 103 || seekCandidate == seekStart) { finishSeek(false, false); return; }
+        tune(seekCandidate);
+        if (!seeking || fd < 0) return;
+        emit seekProgress(seekCandidate);
+        seekConfirmed = false;
+        seekTimer->start(100);
+    }
+    void checkSeek() {
+        if (!seeking || fd < 0) return;
+        v4l2_tuner t{};
+        if (::ioctl(fd, VIDIOC_G_TUNER, &t) < 0) {
+            const QString message = failure(tr("Could not read the FM signal"));
+            stop(); emit error(message); return;
+        }
+        emit signalLevel(qRound(t.signal * 100.0 / 65535), t.rxsubchans & V4L2_TUNER_SUB_STEREO);
+        if (t.signal >= SeekThreshold) {
+            if (seekConfirmed) finishSeek(true, false);
+            else { seekConfirmed = true; seekTimer->start(100); }
+        } else advanceSeek();
+    }
+    void finishSeek(bool found, bool cancelled) {
+        seeking = false;
+        if (seekTimer) seekTimer->stop();
+        if (!found) { tune(seekStart); if (fd < 0) return; }
+        emit seekFinished(found ? seekCandidate : seekStart, found, cancelled);
+    }
     QString failure(const QString &action) {
         return errno == EBUSY ? tr("The card is in use. Stop TV playback or recording, then try again.")
             : action + ": " + QString::fromLocal8Bit(strerror(errno));
@@ -55,7 +93,21 @@ public slots:
         }
         timer->start(1000);
     }
+    void seek(bool upward, int start) {
+        if (seeking) return;
+        if (fd < 0) { tune(start); if (fd < 0) return; }
+        if (!seekTimer) {
+            seekTimer = new QTimer(this); seekTimer->setSingleShot(true);
+            connect(seekTimer, &QTimer::timeout, this, &Receiver::checkSeek);
+        }
+        seeking = true; seekStart = start; seekCandidate = start;
+        seekDirection = upward ? 1 : -1; seekSteps = 0;
+        advanceSeek();
+    }
+    void cancelSeek() { if (seeking) finishSeek(false, true); }
     void stop() {
+        seeking = false;
+        if (seekTimer) seekTimer->stop();
         if (timer) timer->stop();
         if (fd >= 0) { ::close(fd); fd = -1; }
         video.clear();
@@ -63,6 +115,8 @@ public slots:
     }
 signals:
     void tuned(int khz, const QString &video);
+    void seekProgress(int khz);
+    void seekFinished(int khz, bool found, bool cancelled);
     void signalLevel(int percent, bool stereo);
     void error(const QString &message);
     void stopped();
@@ -150,6 +204,7 @@ public:
     double left = 0, right = 0;
     bool stereo = false;
     explicit RadioDisplay(QWidget *parent = nullptr) : QWidget(parent) { setMinimumSize(540, 230); setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed); }
+    QSize sizeHint() const override { return QSize(640,230); }
     void paintEvent(QPaintEvent *) override {
         QPainter p(this); p.setRenderHint(QPainter::Antialiasing);
         const QRect panel = rect().adjusted(1,1,-1,-1);
@@ -181,14 +236,14 @@ class Window : public QWidget {
     QSettings settings;
     RadioDisplay *display;
     QDoubleSpinBox *frequency;
-    QPushButton *play;
+    QPushButton *play, *seekPrevious, *seekNext, *cancelSeek;
     QLabel *status;
     QSlider *volume;
     QToolButton *mute;
     Receiver *receiver;
     QThread thread;
     Sound sound;
-    bool active = false, capturing = false, closing = false;
+    bool active = false, capturing = false, closing = false, seeking = false;
     int current = 98900;
 public:
     explicit Window() : sound(this) {
@@ -199,11 +254,18 @@ public:
         current = qBound(87500, settings.value("frequency",98900).toInt()/50*50,108000);
         auto *controls = new QHBoxLayout;
         play = new QPushButton(QIcon::fromTheme("media-playback-start"),tr("Listen")); play->setObjectName("listen"); play->setMinimumHeight(38); controls->addWidget(play);
-        auto *down = new QToolButton; down->setText("−"); down->setToolTip(tr("Tune down 0.1 MHz")); controls->addWidget(down);
+        auto *down = new QToolButton; down->setObjectName("stepDown"); down->setText("−"); down->setToolTip(tr("Tune down 0.1 MHz")); controls->addWidget(down);
         frequency = new QDoubleSpinBox; frequency->setObjectName("frequency"); frequency->setRange(87.5,108); frequency->setDecimals(2); frequency->setSingleStep(.1); frequency->setSuffix(" MHz"); frequency->setKeyboardTracking(false); frequency->setValue(current/1000.0); controls->addWidget(frequency);
-        auto *up = new QToolButton; up->setText("+"); up->setToolTip(tr("Tune up 0.1 MHz")); controls->addWidget(up); controls->addSpacing(16);
+        auto *up = new QToolButton; up->setObjectName("stepUp"); up->setText("+"); up->setToolTip(tr("Tune up 0.1 MHz")); controls->addWidget(up); controls->addSpacing(16);
         mute = new QToolButton; mute->setText(tr("Mute")); mute->setToolButtonStyle(Qt::ToolButtonTextBesideIcon); mute->setIcon(QIcon::fromTheme("audio-volume-high")); mute->setToolTip(tr("Mute")); mute->setCheckable(true); controls->addWidget(mute);
         volume = new QSlider(Qt::Horizontal); volume->setObjectName("volume"); volume->setRange(0,100); volume->setValue(qBound(0,settings.value("volume",25).toInt(),100)); volume->setToolTip(tr("Volume")); controls->addWidget(volume,1); layout->addLayout(controls);
+        auto *seekRow = new QHBoxLayout;
+        seekPrevious = new QPushButton(tr("Seek Previous")); seekPrevious->setObjectName("seekPrevious");
+        seekNext = new QPushButton(tr("Seek Next")); seekNext->setObjectName("seekNext");
+        cancelSeek = new QPushButton(tr("Cancel Seek")); cancelSeek->setObjectName("cancelSeek"); cancelSeek->setEnabled(false);
+        seekPrevious->setToolTip(tr("Find the previous strong FM signal; wraps around the band."));
+        seekNext->setToolTip(tr("Find the next strong FM signal; wraps around the band."));
+        seekRow->addWidget(seekPrevious); seekRow->addWidget(seekNext); seekRow->addWidget(cancelSeek); layout->addLayout(seekRow);
         auto *heading = new QLabel(tr("FAVORITES")); layout->addWidget(heading);
         auto *grid = new QGridLayout; grid->setSpacing(8);
         for (int i=0;i<6;++i) {
@@ -211,7 +273,7 @@ public:
             favorites[i].frequency = settings.value(group+"frequency",i==0 ? 98900 : 0).toInt();
             favorites[i].name = settings.value(group+"name",i==0 ? "98.9 The Bear" : "").toString();
             if (favorites[i].frequency < 87500 || favorites[i].frequency >108000 || favorites[i].frequency%50) favorites[i] = {};
-            buttons[i] = new QPushButton; buttons[i]->setObjectName(QString("favorite%1").arg(i+1)); buttons[i]->setMinimumHeight(48); buttons[i]->setContextMenuPolicy(Qt::CustomContextMenu); grid->addWidget(buttons[i],i/3,i%3);
+            buttons[i] = new QPushButton; buttons[i]->setObjectName(QString("favorite%1").arg(i+1)); buttons[i]->setMinimumHeight(qMax(48, buttons[i]->fontMetrics().height()*2+18)); buttons[i]->setContextMenuPolicy(Qt::CustomContextMenu); grid->addWidget(buttons[i],i/3,i%3);
             connect(buttons[i], &QPushButton::clicked, this, [this,i] { if (favorites[i].frequency) frequency->setValue(favorites[i].frequency/1000.0); else saveFavorite(i); });
             connect(buttons[i], &QPushButton::customContextMenuRequested, this, [this,i](const QPoint &pos) {
                 QMenu menu;
@@ -227,6 +289,25 @@ public:
         receiver = new Receiver; receiver->moveToThread(&thread); connect(&thread,&QThread::finished,receiver,&QObject::deleteLater); thread.start();
         connect(this,&Window::tuneRequest,receiver,&Receiver::tune);
         connect(this,&Window::stopRequest,receiver,&Receiver::stop);
+        connect(this,&Window::seekRequest,receiver,&Receiver::seek);
+        connect(this,&Window::cancelSeekRequest,receiver,&Receiver::cancelSeek);
+        connect(seekPrevious,&QPushButton::clicked,this,[this]{ startSeek(false); });
+        connect(seekNext,&QPushButton::clicked,this,[this]{ startSeek(true); });
+        connect(cancelSeek,&QPushButton::clicked,this,[this]{ cancelSeek->setEnabled(false); emit cancelSeekRequest(); });
+        connect(receiver,&Receiver::seekProgress,this,[this](int khz) {
+            if (!active || !seeking) return;
+            display->frequency=khz; display->state="SEEKING"; display->station=tr("Searching for a station…"); display->update();
+        });
+        connect(receiver,&Receiver::seekFinished,this,[this](int khz,bool found,bool cancelled) {
+            if (!active) return;
+            setSeeking(false); current=khz;
+            { QSignalBlocker blocker(frequency); frequency->setValue(khz/1000.0); }
+            settings.setValue("frequency",current); refresh();
+            display->state=capturing?"ON AIR":"TUNING"; display->update();
+            status->setText(cancelled ? tr("Seek cancelled. Returned to %1 MHz.").arg(khz/1000.0,0,'f',1)
+                : found ? tr("Found an FM signal at %1 MHz.").arg(khz/1000.0,0,'f',1)
+                : tr("No clear station found. Kept %1 MHz. Check the FM antenna.").arg(khz/1000.0,0,'f',1));
+        });
         connect(receiver,&Receiver::tuned,this,[this](int khz,const QString &video) {
             if (!active) return;
             display->frequency=khz; display->update();
@@ -236,7 +317,7 @@ public:
         connect(receiver,&Receiver::error,this,&Window::fail);
         connect(receiver,&Receiver::stopped,this,[this] { if(!active) {play->setEnabled(true); display->state="READY"; display->signal=0; display->stereo=false; display->update();} });
         connect(&sound,&Sound::error,this,&Window::fail);
-        connect(&sound,&Sound::playing,this,[this] { display->state="ON AIR";display->update();status->setText(tr("Listening. Stop radio to release the card for TV.")); });
+        connect(&sound,&Sound::playing,this,[this] { if(seeking) return; display->state="ON AIR";display->update();status->setText(tr("Listening. Stop radio to release the card for TV.")); });
         connect(&sound,&Sound::levels,this,[this](double l,double r) {display->left=l;display->right=r;display->update();});
         connect(play,&QPushButton::clicked,this,[this] { if(active) stop(); else { active=true;play->setText(tr("Stop"));play->setIcon(QIcon::fromTheme("media-playback-stop"));display->state="TUNING";display->update();status->setText(tr("Tuning the receiver…"));emit tuneRequest(current); } });
         connect(frequency,qOverload<double>(&QDoubleSpinBox::valueChanged),this,[this](double v) {
@@ -244,8 +325,9 @@ public:
         });
         connect(down,&QToolButton::clicked,frequency,&QDoubleSpinBox::stepDown);
         connect(up,&QToolButton::clicked,frequency,&QDoubleSpinBox::stepUp);
-        auto updateVolume = [this] { sound.setVolume(mute->isChecked()?0:volume->value()/100.0f); settings.setValue("volume",volume->value()); mute->setIcon(QIcon::fromTheme(mute->isChecked()?"audio-volume-muted":"audio-volume-high")); };
+        auto updateVolume = [this] { sound.setVolume(seeking || mute->isChecked()?0:volume->value()/100.0f); settings.setValue("volume",volume->value()); mute->setIcon(QIcon::fromTheme(mute->isChecked()?"audio-volume-muted":"audio-volume-high")); };
         connect(volume,&QSlider::valueChanged,this,updateVolume); connect(mute,&QToolButton::toggled,this,updateVolume); updateVolume(); refresh();
+        resize(qMax(690, sizeHint().width()), sizeHint().height());
     }
     ~Window() override {
         closing=true; sound.stop(); QMetaObject::invokeMethod(receiver,"stop",Qt::BlockingQueuedConnection); thread.quit();thread.wait(); settings.sync();
@@ -269,19 +351,38 @@ public:
         if(ok&&!name.isEmpty()) storeFavorite(slot,khz,name.left(48));
     }
     void saveFavorite(int slot) { editFavorite(slot,current); }
+    void setSeeking(bool value) {
+        seeking=value;
+        seekPrevious->setEnabled(!value); seekNext->setEnabled(!value); cancelSeek->setEnabled(value);
+        frequency->setEnabled(!value);
+        findChild<QToolButton *>("stepDown")->setEnabled(!value);
+        findChild<QToolButton *>("stepUp")->setEnabled(!value);
+        for (auto *button:buttons) button->setEnabled(!value);
+        sound.setVolume(value || mute->isChecked()?0:volume->value()/100.0f);
+    }
+    void startSeek(bool upward) {
+        if (seeking || !play->isEnabled()) return;
+        active=true; setSeeking(true);
+        play->setText(tr("Stop")); play->setIcon(QIcon::fromTheme("media-playback-stop"));
+        display->state="SEEKING"; display->station=tr("Searching for a station…"); display->update();
+        status->setText(tr("Searching the FM band. Audio is muted until the search ends."));
+        emit seekRequest(upward,current);
+    }
     void stop() {
-        active=false;capturing=false;play->setEnabled(false);sound.stop(); emit stopRequest();
+        active=false;capturing=false;setSeeking(false);refresh();play->setEnabled(false);sound.stop(); emit stopRequest();
         play->setText(tr("Listen"));play->setIcon(QIcon::fromTheme("media-playback-start"));display->state="STOPPING";display->update();status->setText(tr("Radio stopped. The card is available for TV."));
     }
     void fail(const QString &message) { if(closing)return;stop();status->setText(message); }
 signals:
     void tuneRequest(int khz);
     void stopRequest();
+    void seekRequest(bool upward, int khz);
+    void cancelSeekRequest();
 };
 
 #ifndef RADIO_TEST
 int main(int argc,char **argv) {
-    QApplication app(argc,argv); app.setOrganizationName("Voncloft"); app.setApplicationName("FM Radio"); app.setApplicationVersion("1.0.0");
+    QApplication app(argc,argv); app.setOrganizationName("Voncloft"); app.setApplicationName("FM Radio"); app.setApplicationVersion("1.1.0");
     QLockFile lock(QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation)+"/voncloft-radio.lock");
     if(!lock.tryLock(0)) { QMessageBox::information(nullptr,"FM Radio","FM Radio is already open.");return 0; }
     Window window; window.show();
@@ -341,6 +442,16 @@ private slots:
             for(const auto &reading:meter) if(reading[0].toDouble()>0 || reading[1].toDouble()>0) nonzero=true;
             QVERIFY(nonzero);
             if(qEnvironmentVariableIsSet("RADIO_TEST_SCREENSHOT")) QVERIFY(w.grab().save(qEnvironmentVariable("RADIO_TEST_SCREENSHOT")));
+            w.findChild<QPushButton *>("seekPrevious")->click();
+            QTRY_COMPARE_WITH_TIMEOUT(lcd->state,QString("SEEKING"),2000);
+            QTest::qWait(250);
+            w.findChild<QPushButton *>("cancelSeek")->click();
+            QTRY_VERIFY_WITH_TIMEOUT(w.findChild<QPushButton *>("seekNext")->isEnabled(),5000);
+            QCOMPARE(lcd->frequency,98900);
+            w.findChild<QPushButton *>("seekNext")->click();
+            QTRY_VERIFY_WITH_TIMEOUT(w.findChild<QPushButton *>("seekNext")->isEnabled(),60000);
+            QVERIFY(w.findChild<QLabel *>("status")->text().contains("Found") || w.findChild<QLabel *>("status")->text().contains("No clear station"));
+            QCOMPARE(lcd->frequency,qRound(w.findChild<QDoubleSpinBox *>("frequency")->value()*1000));
             w.findChild<QDoubleSpinBox *>("frequency")->setValue(100.1);
             QTRY_COMPARE_WITH_TIMEOUT(lcd->frequency,100100,5000);
             button->click();

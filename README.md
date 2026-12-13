@@ -25,3 +25,17 @@ Build: cmake -S . -B build && cmake --build build
 Install: DESTDIR=/your/staging/path cmake --install build
 Hardware tests are opt-in: RADIO_HARDWARE_TEST=1 with the radio-tests target.
 # Voncloft-Radio
+
+## Auto seek
+
+**Seek Previous** and **Seek Next** start listening if necessary, scan the US FM
+channel grid in 0.2 MHz steps, and wrap around the band. The app mutes audio while
+searching. **Cancel Seek** returns to the frequency where the search began.
+If no sufficiently strong signal is found, that original frequency is restored.
+Manual tuning is still available for weaker signals and other channel spacing.
+
+The scan reads the tuner's real signal strength and requires two stable readings
+at or above 25 dBuV. The threshold follows the Si4702 recommended RSSI setting in
+[Skyworks AN230](https://www.skyworksinc.com/-/media/Skyworks/SL/documents/public/application-notes/AN230.pdf).
+Seeking runs on the receiver thread, so the window stays responsive and Stop
+releases the tuner. No extra firmware, module reload, or network access is used.
